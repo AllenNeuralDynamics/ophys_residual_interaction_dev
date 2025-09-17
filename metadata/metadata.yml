@@ -1,4 +1,7 @@
 metadata_version: 1
-name: Jinho_base build_test_01
-description: Simply adding RUN --mount=type=secret,id=secrets . /run/secrets/secrets
-  to the docker file, without removing GIT_ACCESS_TOKEN and AWS args
+name: Residual interaction dev
+description: |-
+  Dev place for analyzing functional interaction between cells using GLM (or any other model) fit residuals.
+  Compare with GLM using other features (MVAR), if possible.
+authors:
+- name: Jinho Kim

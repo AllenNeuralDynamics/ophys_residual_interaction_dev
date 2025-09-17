@@ -2,8 +2,28 @@
 	"version": 1,
 	"attached_datasets": [
 		{
-			"id": "cd258fae-7af4-4966-852d-d27076c4f92e",
-			"mount": "test_dataset_for_qc_aggregator"
+			"id": "01ae46a7-3c60-4515-af7f-495f48e20a8b",
+			"mount": "multiplane-ophys_755252_2024-12-16_11-32-36_ctl-vb-design-matrix_2025-09-17_03-22-24"
+		},
+		{
+			"id": "a5827c34-40c5-42e9-b313-177375808914",
+			"mount": "stimuli"
+		},
+		{
+			"id": "a6696cc6-70bc-45db-9acb-8afa996b0448",
+			"mount": "multiplane-ophys_755252_2024-12-16_11-32-36_processed_2025-09-05_14-45-40"
+		},
+		{
+			"id": "d60f375c-0421-456a-8257-3dd6191a04be",
+			"mount": "multiplane-ophys_755252_2024-12-16_11-32-36"
+		},
+		{
+			"id": "f481f34d-9cb8-41df-a64c-636a3b86236d",
+			"mount": "ctl_6_mice_glm_to_clustering-2025-03-22"
+		},
+		{
+			"id": "f6395299-f0c1-477d-aa8c-f1092d5a2347",
+			"mount": "multiplane-ophys_755252_2024-12-16_11-32-36_dlc-eye_2025-02-13_23-26-18"
 		}
 	]
 }

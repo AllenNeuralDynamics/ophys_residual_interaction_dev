@@ -28,7 +28,9 @@ RUN pip install -U --no-cache-dir \
     aind-codeocean-utils \
     aind-data-access-api \
     aind-ophys-utils \
-    aind_session
+    aind_session \
+    netcdf4
+    # h5netcdf
 
 COPY postInstall /
 RUN --mount=type=secret,id=secrets . /run/secrets/secrets \
