@@ -1,18 +1,12 @@
 import numpy as np
 import xarray as xr
-from sklearn.linear_model import Ridge
 from sklearn.metrics import r2_score
 from typing import Dict, List, Tuple, Optional
 from tqdm.auto import tqdm
-from sklearn.gaussian_process import GaussianProcessRegressor
-from sklearn.gaussian_process.kernels import Matern, WhiteKernel, ConstantKernel
-from scipy.optimize import minimize
-from scipy.stats import norm
 import warnings
-from scipy.sparse import csc_matrix, issparse
-from scipy.linalg import cholesky, solve_triangular, LinAlgError
-from scipy.sparse.linalg import spsolve
 
+
+from dual_regularized_ridge import DualRegularizedRidge
 from hyperparameter_optimizer import (
     BayesianOptimizer,
     OptimizedBayesianOptimizer,
@@ -21,10 +15,7 @@ from hyperparameter_optimizer import (
 )
 
 
-# ----------------------------
-# Step 2: Lagged matrix construction with exogenous terms
-# ----------------------------
-
+# Lagged matrix construction with exogenous terms
 def _build_mvarx_xy(Z_neural: np.ndarray, 
                    X_exog: np.ndarray,
                    indices: np.ndarray, 
@@ -75,116 +66,6 @@ def _build_mvarx_xy(Z_neural: np.ndarray,
     
     return X_combined, Y, partition_info
 
-# ----------------------------
-# Step 3: Optimized Dual-regularization Ridge regression
-# ----------------------------
-
-class DualRegularizedRidge:
-    """
-    Optimized Ridge regression with separate regularization for different feature groups.
-    Uses vectorized operations and Cholesky decomposition for numerical stability.
-    """
-    
-    def __init__(self, alpha_neuronal: float, alpha_exogenous: float, 
-                 fit_intercept: bool = False, use_cholesky: bool = True,
-                 use_sparse: bool = False):
-        self.alpha_neuronal = alpha_neuronal
-        self.alpha_exogenous = alpha_exogenous  
-        self.fit_intercept = fit_intercept
-        self.use_cholesky = use_cholesky
-        self.use_sparse = use_sparse
-        self.coef_ = None
-        self.intercept_ = None
-        
-    def fit(self, X: np.ndarray, Y: np.ndarray, partition_info: Dict[str, slice]):
-        """
-        Vectorized fit with separate penalties for neuronal and exogenous terms.
-        Solves for all neurons simultaneously using efficient linear algebra.
-        """
-        T, D = X.shape
-        _, N = Y.shape
-        
-        # Create penalty vector (diagonal elements)
-        penalty = np.zeros(D)
-        penalty[partition_info['neuronal']] = self.alpha_neuronal
-        penalty[partition_info['exogenous']] = self.alpha_exogenous
-        
-        # Convert to sparse if requested and beneficial
-        if self.use_sparse and T > 1000 and D > 1000:
-            X_sparse = csc_matrix(X)
-            coef = self._fit_sparse(X_sparse, Y, penalty)
-        else:
-            coef = self._fit_dense(X, Y, penalty)
-        
-        self.coef_ = coef  # (N, D): each row = coefficients for one output neuron
-        self.intercept_ = np.zeros(N) if not self.fit_intercept else None
-        
-        return self
-    
-    def _fit_dense(self, X: np.ndarray, Y: np.ndarray, penalty: np.ndarray) -> np.ndarray:
-        """Dense matrix solver with vectorized operations."""
-        # Compute X'X once
-        XTX = X.T @ X  # (D, D)
-        XTY = X.T @ Y  # (D, N)
-        
-        # Add penalty to diagonal
-        regularized_XTX = XTX + np.diag(penalty)  # (D, D)
-        
-        if self.use_cholesky:
-            try:
-                # Use Cholesky decomposition for better numerical stability
-                L = cholesky(regularized_XTX, lower=True)
-                # Solve L @ L.T @ coef.T = XTY
-                # First solve L @ z = XTY
-                z = solve_triangular(L, XTY, lower=True)
-                # Then solve L.T @ coef.T = z
-                coef_T = solve_triangular(L.T, z, lower=False)
-                coef = coef_T.T  # (N, D)
-            except LinAlgError:
-                # Fallback to standard solve if Cholesky fails
-                coef = np.linalg.solve(regularized_XTX, XTY).T
-        else:
-            # Standard approach - solve all neurons at once
-            try:
-                coef = np.linalg.solve(regularized_XTX, XTY).T  # (N, D)
-            except np.linalg.LinAlgError:
-                # Fallback to pseudo-inverse
-                coef = np.linalg.pinv(regularized_XTX) @ XTY
-                coef = coef.T
-        
-        return coef
-    
-    def _fit_sparse(self, X_sparse, Y: np.ndarray, penalty: np.ndarray) -> np.ndarray:
-        """Sparse matrix solver for large datasets."""
-        from scipy.sparse import diags
-        
-        # Compute X'X for sparse matrix
-        XTX = X_sparse.T @ X_sparse
-        XTY = X_sparse.T @ Y
-        
-        # Add penalty as diagonal matrix
-        penalty_diag = diags(penalty, format='csc')
-        regularized_XTX = XTX + penalty_diag
-        
-        # Solve for each neuron (sparse solver doesn't handle multiple RHS well)
-        coef_list = []
-        for n in range(Y.shape[1]):
-            try:
-                beta = spsolve(regularized_XTX, XTY[:, n])
-                coef_list.append(beta)
-            except:
-                # Fallback to dense if sparse fails
-                beta = np.linalg.pinv(regularized_XTX.toarray()) @ XTY[:, n]
-                coef_list.append(beta)
-        
-        coef = np.array(coef_list)  # (N, D)
-        return coef
-    
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Vectorized prediction."""
-        if self.coef_ is None:
-            raise ValueError("Model not fitted yet")
-        return X @ self.coef_.T  # (T, N)
 
 def _fit_dual_ridge(X: np.ndarray, Y: np.ndarray, 
                    alpha_neuronal: float, alpha_exogenous: float,
@@ -320,7 +201,9 @@ def _select_dual_alphas(inner_folds,
         'method': method
     }
 
+# -----------------
 # Main MVARX function
+# -----------------
 def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                        design_matrix: xr.DataArray,
                        frame_nested_folds: Dict[int, Dict],
@@ -419,7 +302,7 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                       f"train={len(train_idx)} frames, test={len(test_idx)} frames")
 
             # -----------------
-            # Inner CV selection (refactored)
+            # Inner CV selection
             # -----------------
             if hyperopt_method == 'grid':
                 best_alpha_n, best_alpha_e, inner_info = _select_dual_alphas(
