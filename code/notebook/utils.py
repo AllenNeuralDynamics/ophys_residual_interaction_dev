@@ -231,91 +231,63 @@ def convert_contig_to_frame_folds(contig_nested_folds, contig_bins, num_frames):
 
 
 def run_mvarx_workflow(session_key, 
-                      regressor_names=['running_0', 'licks_0'],
                       contig_length_s=10,
                       n_outer_folds=5,
                       n_inner_folds=5,
-                      hyperopt_method='grid',
-                      random_state=None):
+                      lag_grid=[1, 2, 3],
+                      hyperopt_method='grid',   # 'grid' | 'bayesian_standard' | 'bayesian_optimized' | 'bayesian_quasi_random'
+                      alpha_neuronal_grid=np.logspace(1, 6, 7),
+                      alpha_exogenous_grid=np.logspace(0, 5, 7),
+                      alpha_neuronal_bounds=(1e1, 1e6),
+                      alpha_exogenous_bounds=(1e0, 1e5),
+                      n_initial_samples=8,
+                      n_bo_iterations=15,
+                      random_state=None,
+                      progress=True):
     """
-    Complete MVARX workflow with simplified 2-step adaptive search.
-    
-    Args:
-        hyperopt_method: 'grid' or 'bayesian'
+    Complete MVARX workflow.
+
+    hyperopt_method:
+      grid
+      bayesian_standard
+      bayesian_optimized
+      bayesian_quasi_random
     """
     import mvarx
-    
     if random_state is None:
         random_state = np.random.randint(0, 10000)
-    
-    # Load data
+
     design_matrix, activity_traces = load_data(session_key)
     ophys_frame_rate = get_ophys_frame_rate(session_key)
     num_frames = activity_traces.shape[0]
-    
-    # Create folds
+
     contig_bins = set_contig_bins(num_frames, ophys_frame_rate, contig_length_s=contig_length_s)
     stratifications = set_contig_stratification(session_key, design_matrix, contig_bins)
-    contig_nested_folds = create_contig_nested_folds(stratifications, n_outer_folds=n_outer_folds, 
-                                                   n_inner_folds=n_inner_folds, random_state=random_state)
+    contig_nested_folds = create_contig_nested_folds(stratifications,
+                                                     n_outer_folds=n_outer_folds,
+                                                     n_inner_folds=n_inner_folds,
+                                                     random_state=random_state)
     frame_nested_folds = convert_contig_to_frame_folds(contig_nested_folds, contig_bins, num_frames)
-    
-    # Run MVARX with 2-step adaptive search
-    mvarx_results = mvarx.run_mvarx_nested_cv(
+
+    kwargs = dict(
         activity_traces=activity_traces,
-        design_matrix=design_matrix, 
+        design_matrix=design_matrix,
         frame_nested_folds=frame_nested_folds,
-        regressor_names=regressor_names,
+        lag_grid=lag_grid,
         hyperopt_method=hyperopt_method,
-        progress=True
+        progress=progress
     )
-    
+    if hyperopt_method == 'grid':
+        kwargs.update(dict(
+            alpha_neuronal_grid=alpha_neuronal_grid,
+            alpha_exogenous_grid=alpha_exogenous_grid
+        ))
+    else:
+        kwargs.update(dict(
+            alpha_neuronal_bounds=alpha_neuronal_bounds,
+            alpha_exogenous_bounds=alpha_exogenous_bounds,
+            n_initial_samples=n_initial_samples,
+            n_bo_iterations=n_bo_iterations
+        ))
+    mvarx_results = mvarx.run_mvarx_nested_cv(**kwargs)
     return mvarx_results, design_matrix, activity_traces, frame_nested_folds
-
-
-def run_mvarx_bayesian_workflow(session_key, 
-                               contig_length_s=10,
-                               n_outer_folds=5,
-                               n_inner_folds=5,
-                               n_initial_samples=8,
-                               n_bo_iterations=15,
-                               alpha_neuronal_bounds=(1e-2, 1e3),
-                               alpha_exogenous_bounds=(1e-2, 1e3),
-                               random_state=None):
-    """
-    MVARX workflow with Bayesian hyperparameter optimization.
-    """
-    import mvarx
-    
-    if random_state is None:
-        random_state = np.random.randint(0, 10000)
-    
-    # Load data
-    design_matrix, activity_traces = load_data(session_key)
-    ophys_frame_rate = get_ophys_frame_rate(session_key)
-    num_frames = activity_traces.shape[0]
-    
-    # Create folds
-    contig_bins = set_contig_bins(num_frames, ophys_frame_rate, contig_length_s=contig_length_s)
-    stratifications = set_contig_stratification(session_key, design_matrix, contig_bins)
-    contig_nested_folds = create_contig_nested_folds(stratifications, n_outer_folds=n_outer_folds, 
-                                                   n_inner_folds=n_inner_folds, random_state=random_state)
-    frame_nested_folds = convert_contig_to_frame_folds(contig_nested_folds, contig_bins, num_frames)
-    
-    # Run MVARX with Bayesian optimization
-    mvarx_results = mvarx.run_mvarx_nested_cv(
-        activity_traces=activity_traces,
-        design_matrix=design_matrix, 
-        frame_nested_folds=frame_nested_folds,
-        regressor_names=regressor_names,
-        hyperopt_method='bayesian',
-        alpha_neuronal_bounds=alpha_neuronal_bounds,
-        alpha_exogenous_bounds=alpha_exogenous_bounds,
-        n_initial_samples=n_initial_samples,
-        n_bo_iterations=n_bo_iterations,
-        progress=True
-    )
-    
-    return mvarx_results, design_matrix, activity_traces, frame_nested_folds
-
-
