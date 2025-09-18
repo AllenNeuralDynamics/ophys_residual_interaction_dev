@@ -13,7 +13,12 @@ from scipy.sparse import csc_matrix, issparse
 from scipy.linalg import cholesky, solve_triangular, LinAlgError
 from scipy.sparse.linalg import spsolve
 
-from hyperparameter_bayesian import BayesianOptimizer, OptimizedBayesianOptimizer, QuasiRandomOptimizer
+from hyperparameter_optimizer import (
+    BayesianOptimizer,
+    OptimizedBayesianOptimizer,
+    QuasiRandomOptimizer,
+    GridSearchOptimizer
+)
 
 
 # ----------------------------
@@ -203,419 +208,119 @@ def _fit_dual_ridge(X: np.ndarray, Y: np.ndarray,
     model.fit(X, Y, partition_info)
     return model
 
-# ----------------------------
-# Grid Search with 2-Step Adaptive Refinement
-# ----------------------------
-
-def _inner_cv_select_dual_alphas_grid(data_2d: np.ndarray,
-                                     X_exog: np.ndarray,
-                                     inner_folds: List[Dict[str, List[int]]],
-                                     p: int,
-                                     alpha_neuronal_grid: np.ndarray = None,
-                                     alpha_exogenous_grid: np.ndarray = None,
-                                     progress: bool = True,
-                                     outer_idx: int = None) -> Tuple[float, float, Dict]:
-    """
-    2-Step Adaptive Grid Search:
-    Step 1: Coarse grid search with default resolution
-    Step 2: Fine grid search around best region if optimal is at boundary
-    """
+# Shared evaluation helpers
+def _cv_mean_r2_for_alphas(data_2d, X_exog, inner_folds, p, alpha_n, alpha_e):
+    """Return (mean_r2, per_fold_scores) for given alpha pair."""
     from mvar import _zscore_on_indices
-    
-    # Default grids if not provided
-    if alpha_neuronal_grid is None:
-        alpha_neuronal_grid = np.logspace(-2, 3, 7)  # 0.01 to 1000
-    if alpha_exogenous_grid is None:
-        alpha_exogenous_grid = np.logspace(-2, 3, 7)  # 0.01 to 1000
-    
-    if progress:
-        print(f"  2-Step Grid Search: Initial {len(alpha_neuronal_grid)}×{len(alpha_exogenous_grid)} grid")
-    
-    def evaluate_grid(neuro_grid, exog_grid, desc_suffix=""):
-        """Evaluate a grid of alpha combinations."""
+    fold_scores = []
+    for inner in inner_folds:
+        train_idx = np.array(inner['train'], dtype=int)
+        val_idx = np.array(inner['validation'], dtype=int)
+        Z, _, _ = _zscore_on_indices(data_2d, fit_idx=train_idx)
+        Xtr, Ytr, part = _build_mvarx_xy(Z, X_exog, train_idx, p)
+        Xva, Yva, _ = _build_mvarx_xy(Z, X_exog, val_idx, p)
+        if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
+            fold_scores.append(np.nan)
+            continue
+        model = _fit_dual_ridge(Xtr, Ytr, alpha_n, alpha_e, part)
+        Yhat = model.predict(Xva)
+        fold_scores.append(r2_score(Yva, Yhat, multioutput='uniform_average'))
+    return (np.nanmean(fold_scores) if fold_scores else -np.inf, fold_scores)
+
+def _fit_eval_overfitting(Z, X_exog, train_idx, test_idx, p, alpha_n, alpha_e):
+    """Fit final model and compute train/test R² + gap."""
+    Xtr, Ytr, part = _build_mvarx_xy(Z, X_exog, train_idx, p)
+    Xte, Yte, _ = _build_mvarx_xy(Z, X_exog, test_idx, p)
+    if Xtr.shape[0] == 0 or Xte.shape[0] == 0:
+        return np.nan, np.nan, np.nan, part, {'coef_shape': None}
+    model = _fit_dual_ridge(Xtr, Ytr, alpha_n, alpha_e, part)
+    Ytr_hat = model.predict(Xtr)
+    Yte_hat = model.predict(Xte)
+    train_r2 = r2_score(Ytr, Ytr_hat, multioutput='uniform_average')
+    test_r2 = r2_score(Yte, Yte_hat, multioutput='uniform_average')
+    gap = train_r2 - test_r2
+    return train_r2, test_r2, gap, part, {
+        'coef_shape': tuple(model.coef_.shape),
+        'alpha_neuronal': float(alpha_n),
+        'alpha_exogenous': float(alpha_e),
+    }
+
+# Unified dual-alpha selection
+def _select_dual_alphas(inner_folds,
+                        data_2d,
+                        X_exog,
+                        p: int,
+                        method: str,
+                        alpha_neuronal_grid=None,
+                        alpha_exogenous_grid=None,
+                        alpha_neuronal_bounds=(1e-2, 1e3),
+                        alpha_exogenous_bounds=(1e-2, 1e3),
+                        n_initial_samples=5,
+                        n_iterations=15,
+                        progress=True,
+                        outer_idx=None):
+    """
+    Unified selector.
+    method ∈ {'grid','bayesian_standard','bayesian_optimized','bayesian_quasi_random'}
+    """
+    method = method.lower()
+
+    if method == 'grid':
+        if alpha_neuronal_grid is None:
+            alpha_neuronal_grid = np.logspace(-2, 3, 7)
+        if alpha_exogenous_grid is None:
+            alpha_exogenous_grid = np.logspace(-2, 3, 7)
+        if progress:
+            print(f"  Grid: {len(alpha_neuronal_grid)}×{len(alpha_exogenous_grid)}")
+        best = (-np.inf, None, None)
         score_grid = {}
-        best_score = -np.inf
-        best_alphas = (neuro_grid[0], exog_grid[0])
-        
-        total_combinations = len(neuro_grid) * len(exog_grid)
-        pbar = None
-        if progress:
-            pbar = tqdm(total=total_combinations * len(inner_folds),
-                       desc=f"Outer {outer_idx} | p={p} | Grid{desc_suffix}",
-                       leave=False)
-        
-        for alpha_n in neuro_grid:
-            for alpha_e in exog_grid:
-                fold_scores = []
-                
-                for inner in inner_folds:
-                    train_idx = np.array(inner['train'], dtype=int)
-                    val_idx = np.array(inner['validation'], dtype=int)
-                    
-                    Z, _, _ = _zscore_on_indices(data_2d, fit_idx=train_idx)
-                    Xtr, Ytr, partition = _build_mvarx_xy(Z, X_exog, train_idx, p)
-                    Xva, Yva, _ = _build_mvarx_xy(Z, X_exog, val_idx, p)
-                    
-                    if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
-                        fold_scores.append(np.nan)
-                        if pbar: pbar.update(1)
-                        continue
-                    
-                    model = _fit_dual_ridge(Xtr, Ytr, alpha_n, alpha_e, partition)
-                    Yhat = model.predict(Xva)
-                    r2 = r2_score(Yva, Yhat, multioutput='uniform_average')
-                    fold_scores.append(r2)
-                    
-                    if pbar: pbar.update(1)
-                
-                mean_score = np.nanmean(fold_scores) if fold_scores else -np.inf
-                score_grid[(float(alpha_n), float(alpha_e))] = {
-                    'mean_score': mean_score,
-                    'fold_scores': fold_scores
-                }
-                
-                if mean_score > best_score:
-                    best_score = mean_score
-                    best_alphas = (float(alpha_n), float(alpha_e))
-        
-        if pbar:
-            pbar.close()
-            
-        return best_alphas, best_score, score_grid
-    
-    # Step 1: Initial coarse grid search
-    best_alphas, best_score, initial_score_grid = evaluate_grid(
-        alpha_neuronal_grid, alpha_exogenous_grid
-    )
-    best_alpha_n, best_alpha_e = best_alphas
-    
-    # Step 2: Check if refinement is needed (optimal at boundary)
-    neuro_at_boundary = (best_alpha_n == alpha_neuronal_grid.min() or 
-                        best_alpha_n == alpha_neuronal_grid.max())
-    exog_at_boundary = (best_alpha_e == alpha_exogenous_grid.min() or 
-                       best_alpha_e == alpha_exogenous_grid.max())
-    
-    final_score_grid = initial_score_grid
-    
-    if neuro_at_boundary or exog_at_boundary:
-        if progress:
-            boundary_params = []
-            if neuro_at_boundary: boundary_params.append(f"neuronal({best_alpha_n:.1e})")
-            if exog_at_boundary: boundary_params.append(f"exogenous({best_alpha_e:.1e})")
-            print(f"  → Boundary detected: {', '.join(boundary_params)}")
-            print(f"  → Expanding search space for refinement")
-        
-        # Create expanded refined grids
-        refined_neuro_grid = alpha_neuronal_grid.copy()
-        refined_exog_grid = alpha_exogenous_grid.copy()
-        
-        # Expand neuronal grid if at boundary
-        if neuro_at_boundary:
-            if best_alpha_n == alpha_neuronal_grid.min():
-                # Extend lower bound
-                new_min = max(best_alpha_n / 100, 1e-6)
-                refined_neuro_grid = np.logspace(np.log10(new_min), np.log10(best_alpha_n * 10), 7)
-            else:  # at max
-                # Extend upper bound  
-                new_max = min(best_alpha_n * 100, 1e6)
-                refined_neuro_grid = np.logspace(np.log10(best_alpha_n / 10), np.log10(new_max), 7)
-        else:
-            # Focus around best value
-            neuro_idx = np.argmin(np.abs(alpha_neuronal_grid - best_alpha_n))
-            start_idx = max(0, neuro_idx - 1)
-            end_idx = min(len(alpha_neuronal_grid), neuro_idx + 2)
-            if end_idx - start_idx >= 2:
-                refined_neuro_grid = np.logspace(
-                    np.log10(alpha_neuronal_grid[start_idx]), 
-                    np.log10(alpha_neuronal_grid[end_idx-1]), 5
-                )
-        
-        # Expand exogenous grid if at boundary
-        if exog_at_boundary:
-            if best_alpha_e == alpha_exogenous_grid.min():
-                # Extend lower bound
-                new_min = max(best_alpha_e / 100, 1e-6) 
-                refined_exog_grid = np.logspace(np.log10(new_min), np.log10(best_alpha_e * 10), 7)
-            else:  # at max
-                # Extend upper bound
-                new_max = min(best_alpha_e * 100, 1e6)
-                refined_exog_grid = np.logspace(np.log10(best_alpha_e / 10), np.log10(new_max), 7)
-        else:
-            # Focus around best value
-            exog_idx = np.argmin(np.abs(alpha_exogenous_grid - best_alpha_e))
-            start_idx = max(0, exog_idx - 1)
-            end_idx = min(len(alpha_exogenous_grid), exog_idx + 2)
-            if end_idx - start_idx >= 2:
-                refined_exog_grid = np.logspace(
-                    np.log10(alpha_exogenous_grid[start_idx]),
-                    np.log10(alpha_exogenous_grid[end_idx-1]), 5
-                )
-        
-        if progress:
-            print(f"  → Refined grid: {len(refined_neuro_grid)}×{len(refined_exog_grid)}")
-        
-        # Step 2: Refined grid search
-        refined_best_alphas, refined_best_score, refined_score_grid = evaluate_grid(
-            refined_neuro_grid, refined_exog_grid, " (Refined)"
-        )
-        
-        # Use refined results if better
-        if refined_best_score > best_score:
-            best_alpha_n, best_alpha_e = refined_best_alphas
-            final_score_grid = refined_score_grid
-    
-    if progress:
-        print(f"  → Final: α_neuronal={best_alpha_n:.2e}, α_exogenous={best_alpha_e:.2e}")
-        ratio = best_alpha_n / best_alpha_e if best_alpha_e > 0 else np.inf
-        print(f"  → Regularization ratio: {ratio:.1f}x")
-    
-    return best_alpha_n, best_alpha_e, final_score_grid
-
-# ----------------------------
-# Bayesian Optimization with Adaptive Bounds
-# ----------------------------
-
-
-
-def _inner_cv_select_dual_alphas_bayesian(data_2d: np.ndarray,
-                                         X_exog: np.ndarray,
-                                         inner_folds: List[Dict[str, List[int]]],
-                                         p: int,
-                                         alpha_neuronal_bounds: Tuple[float, float] = (1e-2, 1e3),
-                                         alpha_exogenous_bounds: Tuple[float, float] = (1e-2, 1e3),
-                                         n_initial_samples: int = 8,
-                                         n_bo_iterations: int = 15,
-                                         boundary_tolerance: float = 0.1,
-                                         max_expansions: int = 1,
-                                         expansion_factor: float = 100.0,
-                                         progress: bool = True,
-                                         outer_idx: int = None) -> Tuple[float, float, Dict]:
-    """
-    2-Step Adaptive Bayesian Optimization:
-    Step 1: Initial Bayesian optimization within given bounds
-    Step 2: If optimal is near boundary, expand bounds and refine
-    """
-    from mvar import _zscore_on_indices
-    
-    if progress:
-        print(f"  2-Step Bayesian optimization: {n_initial_samples} initial + {n_bo_iterations} BO iterations")
-    
-    def evaluate_params(alpha_neuronal: float, alpha_exogenous: float) -> float:
-        """Evaluate hyperparameters via cross-validation."""
-        fold_scores = []
-        
-        for inner in inner_folds:
-            train_idx = np.array(inner['train'], dtype=int)
-            val_idx = np.array(inner['validation'], dtype=int)
-            
-            Z, _, _ = _zscore_on_indices(data_2d, fit_idx=train_idx)
-            Xtr, Ytr, partition = _build_mvarx_xy(Z, X_exog, train_idx, p)
-            Xva, Yva, _ = _build_mvarx_xy(Z, X_exog, val_idx, p)
-            
-            if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
-                fold_scores.append(np.nan)
-                continue
-                
-            model = _fit_dual_ridge(Xtr, Ytr, alpha_neuronal, alpha_exogenous, partition)
-            Yhat = model.predict(Xva)
-            r2 = r2_score(Yva, Yhat, multioutput='uniform_average')
-            fold_scores.append(r2)
-        
-        return np.nanmean(fold_scores) if fold_scores else -np.inf
-    
-    def run_bayesian_round(neuro_bounds, exog_bounds, desc_suffix=""):
-        """Run one round of Bayesian optimization."""
-        bounds = [neuro_bounds, exog_bounds]
-        
-        bo = BayesianOptimizer(
-            bounds=bounds,
-            acquisition_func='ei',
-            xi=0.01,
-            random_state=42 + (outer_idx if outer_idx else 0)
-        )
-        
-        total_evaluations = n_initial_samples + n_bo_iterations
-        pbar = None
-        if progress:
-            pbar = tqdm(total=total_evaluations,
-                       desc=f"Outer {outer_idx} | p={p} | Bayesian{desc_suffix}",
-                       leave=False)
-        
-        # Phase 1: Random initialization
-        for i in range(n_initial_samples):
-            params = np.array([
-                np.random.uniform(*neuro_bounds),
-                np.random.uniform(*exog_bounds)
-            ])
-            
-            score = evaluate_params(params[0], params[1])
-            bo.update(params, score)
-            
-            if pbar: pbar.update(1)
-        
-        # Phase 2: Bayesian optimization iterations
-        for i in range(n_bo_iterations):
-            next_params = bo.suggest_next_params()
-            score = evaluate_params(next_params[0], next_params[1])
-            bo.update(next_params, score)
-            
-            if pbar: pbar.update(1)
-        
+        total = len(alpha_neuronal_grid) * len(alpha_exogenous_grid)
+        pbar = tqdm(total=total, leave=False,
+                    desc=f"Outer {outer_idx} | p={p} | Grid") if progress else None
+        for an in alpha_neuronal_grid:
+            for ae in alpha_exogenous_grid:
+                mean_r2, folds = _cv_mean_r2_for_alphas(data_2d, X_exog, inner_folds, p, an, ae)
+                score_grid[(float(an), float(ae))] = {'mean_score': mean_r2, 'fold_scores': folds}
+                if mean_r2 > best[0]:
+                    best = (mean_r2, float(an), float(ae))
+                if pbar: pbar.update(1)
         if pbar: pbar.close()
-        
-        return bo.get_best_params()
-    
-    # Step 1: Initial Bayesian optimization
-    best_params, best_score = run_bayesian_round(
-        alpha_neuronal_bounds, alpha_exogenous_bounds
-    )
-    
-    # Step 2: Check if refinement is needed (optimal near boundary)
-    best_alpha_n, best_alpha_e = best_params
-    
-    neuro_range = alpha_neuronal_bounds[1] - alpha_neuronal_bounds[0]
-    exog_range = alpha_exogenous_bounds[1] - alpha_exogenous_bounds[0]
-    
-    neuro_near_boundary = ((best_alpha_n - alpha_neuronal_bounds[0]) / neuro_range < boundary_tolerance or
-                          (alpha_neuronal_bounds[1] - best_alpha_n) / neuro_range < boundary_tolerance)
-    exog_near_boundary = ((best_alpha_e - alpha_exogenous_bounds[0]) / exog_range < boundary_tolerance or
-                         (alpha_exogenous_bounds[1] - best_alpha_e) / exog_range < boundary_tolerance)
-    
-    evaluation_history = {'n_expansions': 0, 'expansion_details': []}
-    
-    if (neuro_near_boundary or exog_near_boundary) and max_expansions > 0:
-        if progress:
-            boundary_params = []
-            if neuro_near_boundary: boundary_params.append(f"neuronal({best_alpha_n:.1e})")
-            if exog_near_boundary: boundary_params.append(f"exogenous({best_alpha_e:.1e})")
-            print(f"  → Boundary proximity detected: {', '.join(boundary_params)}")
-            print(f"  → Expanding search space for refinement")
-        
-        # Expand bounds
-        if neuro_near_boundary:
-            center = best_alpha_n
-            expanded_neuro_bounds = (
-                max(center / expansion_factor, 1e-6),
-                min(center * expansion_factor, 1e6)
-            )
-        else:
-            expanded_neuro_bounds = alpha_neuronal_bounds
-            
-        if exog_near_boundary:
-            center = best_alpha_e  
-            expanded_exog_bounds = (
-                max(center / expansion_factor, 1e-6),
-                min(center * expansion_factor, 1e6)
-            )
-        else:
-            expanded_exog_bounds = alpha_exogenous_bounds
-        
-        if progress:
-            print(f"  → Expanded neuronal: [{expanded_neuro_bounds[0]:.1e}, {expanded_neuro_bounds[1]:.1e}]")
-            print(f"  → Expanded exogenous: [{expanded_exog_bounds[0]:.1e}, {expanded_exog_bounds[1]:.1e}]")
-        
-        # Step 2: Refined Bayesian optimization
-        refined_best_params, refined_best_score = run_bayesian_round(
-            expanded_neuro_bounds, expanded_exog_bounds, " (Refined)"
-        )
-        
-        if refined_best_score > best_score:
-            best_params = refined_best_params
-            best_score = refined_best_score
-        
-        evaluation_history = {
-            'n_expansions': 1,
-            'expansion_details': [{
-                'original_bounds': (alpha_neuronal_bounds, alpha_exogenous_bounds),
-                'expanded_bounds': (expanded_neuro_bounds, expanded_exog_bounds),
-                'boundary_triggers': {
-                    'neuronal': neuro_near_boundary,
-                    'exogenous': exog_near_boundary
-                }
-            }]
-        }
-    
-    best_alpha_n, best_alpha_e = best_params
-    
-    if progress:
-        print(f"  → Final: α_neuronal={best_alpha_n:.2e}, α_exogenous={best_alpha_e:.2e}")
-        ratio = best_alpha_n / best_alpha_e if best_alpha_e > 0 else np.inf
-        print(f"  → Regularization ratio: {ratio:.1f}x")
-        print(f"  → Best CV score: {best_score:.4f}")
-    
-    return best_alpha_n, best_alpha_e, evaluation_history
+        return best[1], best[2], score_grid
 
-
-def _inner_cv_select_dual_alphas_fast_bayesian(data_2d: np.ndarray,
-                                              X_exog: np.ndarray,
-                                              inner_folds: List[Dict[str, List[int]]],
-                                              p: int,
-                                              alpha_neuronal_bounds: Tuple[float, float] = (1e-2, 1e3),
-                                              alpha_exogenous_bounds: Tuple[float, float] = (1e-2, 1e3),
-                                              n_initial_samples: int = 5,  # Reduced
-                                              n_bo_iterations: int = 10,   # Reduced 
-                                              progress: bool = True,
-                                              outer_idx: int = None) -> Tuple[float, float, Dict]:
-    """
-    Fast Bayesian optimization with reduced overhead.
-    """
-    from mvar import _zscore_on_indices
-    
-    if progress:
-        print(f"  Fast Bayesian: {n_initial_samples} initial + {n_bo_iterations} iterations")
-    
-    def evaluate_params(alpha_neuronal: float, alpha_exogenous: float) -> float:
-        """Evaluate hyperparameters via cross-validation."""
-        fold_scores = []
-        
-        for inner in inner_folds:
-            train_idx = np.array(inner['train'], dtype=int)
-            val_idx = np.array(inner['validation'], dtype=int)
-            
-            Z, _, _ = _zscore_on_indices(data_2d, fit_idx=train_idx)
-            Xtr, Ytr, partition = _build_mvarx_xy(Z, X_exog, train_idx, p)
-            Xva, Yva, _ = _build_mvarx_xy(Z, X_exog, val_idx, p)
-            
-            if Xtr.shape[0] == 0 or Xva.shape[0] == 0:
-                fold_scores.append(np.nan)
-                continue
-                
-            model = _fit_dual_ridge(Xtr, Ytr, alpha_neuronal, alpha_exogenous, partition)
-            Yhat = model.predict(Xva)
-            r2 = r2_score(Yva, Yhat, multioutput='uniform_average')
-            fold_scores.append(r2)
-        
-        return np.nanmean(fold_scores) if fold_scores else -np.inf
-    
-    # Use optimized Bayesian optimizer
+    bayesian_cls_map = {
+        'bayesian_standard': BayesianOptimizer,
+        'bayesian_optimized': OptimizedBayesianOptimizer,
+        'bayesian_quasi_random': QuasiRandomOptimizer
+    }
+    opt_cls = bayesian_cls_map.get(method)
+    if opt_cls is None:
+        raise ValueError(f"Unknown method '{method}'. Expected one of "
+                         f"{list(bayesian_cls_map.keys()) + ['grid']}")
     bounds = [alpha_neuronal_bounds, alpha_exogenous_bounds]
-    bo = OptimizedBayesianOptimizer(bounds=bounds, random_state=42)
-    
-    total_evaluations = n_initial_samples + n_bo_iterations
-    
-    # Random initialization
-    for i in range(n_initial_samples):
-        params = np.array([
-            np.random.uniform(*alpha_neuronal_bounds),
-            np.random.uniform(*alpha_exogenous_bounds)
-        ])
-        score = evaluate_params(params[0], params[1])
-        bo.update(params, score)
-    
-    # Optimized BO iterations  
-    for i in range(n_bo_iterations):
-        next_params = bo.suggest_next_params()
-        score = evaluate_params(next_params[0], next_params[1])
-        bo.update(next_params, score)
-    
-    best_params, best_score = bo.get_best_params()
-    
-    return best_params[0], best_params[1], {'method': 'fast_bayesian'}
+    optimizer = opt_cls(bounds=bounds, random_state=42 + (outer_idx or 0))
+    if progress:
+        label = {
+            'bayesian_standard': 'Bayesian (standard)',
+            'bayesian_optimized': 'Bayesian (optimized)',
+            'bayesian_quasi_random': 'Bayesian (quasi-random)'
+        }[method]
+        print(f"  {label}: {n_initial_samples} initial + {n_iterations} opt")
+    for _ in range(n_initial_samples):
+        params = np.array([np.random.uniform(*bounds[0]),
+                           np.random.uniform(*bounds[1])])
+        mean_r2, _ = _cv_mean_r2_for_alphas(data_2d, X_exog, inner_folds, p, params[0], params[1])
+        optimizer.update(params, mean_r2)
+    for _ in range(n_iterations):
+        params = optimizer.suggest_next_params()
+        mean_r2, _ = _cv_mean_r2_for_alphas(data_2d, X_exog, inner_folds, p, params[0], params[1])
+        optimizer.update(params, mean_r2)
+    best_params, best_score = optimizer.get_best_params()
+    return float(best_params[0]), float(best_params[1]), {
+        'best_score': float(best_score),
+        'method': method
+    }
 
-# ----------------------------
-# Main MVARX function (simplified)
-# ----------------------------
-
+# Main MVARX function
 def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                        design_matrix: xr.DataArray,
                        frame_nested_folds: Dict[int, Dict],
@@ -698,6 +403,8 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
 
         # Collect fold metrics to summarize
         test_r2_list = []
+        train_r2_list = []
+        overfit_gap_list = []
         fold_records = {}
 
         # Iterate outer folds in a stable order
@@ -712,34 +419,34 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                       f"train={len(train_idx)} frames, test={len(test_idx)} frames")
 
             # -----------------
-            # Inner CV: pick alphas
+            # Inner CV selection (refactored)
             # -----------------
             if hyperopt_method == 'grid':
-                best_alpha_n, best_alpha_e, inner_info = _inner_cv_select_dual_alphas_grid(
+                best_alpha_n, best_alpha_e, inner_info = _select_dual_alphas(
+                    inner_folds=inner_folds,
                     data_2d=data_2d,
                     X_exog=X_exog_full,
-                    inner_folds=inner_folds,
                     p=p,
+                    method='grid',
                     alpha_neuronal_grid=alpha_neuronal_grid,
                     alpha_exogenous_grid=alpha_exogenous_grid,
                     progress=progress,
                     outer_idx=outer_idx
                 )
-            elif hyperopt_method == 'bayesian':
-                best_alpha_n, best_alpha_e, inner_info = _inner_cv_select_dual_alphas_bayesian(
+            else:  # bayesian
+                best_alpha_n, best_alpha_e, inner_info = _select_dual_alphas(
+                    inner_folds=inner_folds,
                     data_2d=data_2d,
                     X_exog=X_exog_full,
-                    inner_folds=inner_folds,
                     p=p,
+                    method='bayesian_optimized',
                     alpha_neuronal_bounds=alpha_neuronal_bounds,
                     alpha_exogenous_bounds=alpha_exogenous_bounds,
                     n_initial_samples=n_initial_samples,
-                    n_bo_iterations=n_bo_iterations,
+                    n_iterations=n_bo_iterations,
                     progress=progress,
                     outer_idx=outer_idx
                 )
-            else:
-                raise ValueError("hyperopt_method must be 'grid' or 'bayesian'")
 
             # -----------------
             # Outer fit/eval with chosen alphas
@@ -747,35 +454,16 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
             from mvar import _zscore_on_indices  # use the same standardization helper
 
             # Z-score using train stats only; apply to all timepoints
-            Z, mu, sigma = _zscore_on_indices(data_2d, fit_idx=train_idx)
+            Z, _, _ = _zscore_on_indices(data_2d, fit_idx=train_idx)
 
-            # Build designs
-            Xtr, Ytr, partition = _build_mvarx_xy(Z, X_exog_full, train_idx, p)
-            Xte, Yte, _ = _build_mvarx_xy(Z, X_exog_full, test_idx, p)
-
-            if Xtr.shape[0] == 0 or Xte.shape[0] == 0:
-                if progress:
-                    print("  ! Empty train/test after lag filtering; recording NaN R²")
-                test_r2 = np.nan
-                model_summary = {'coef_shape': None}
-            else:
-                model = _fit_dual_ridge(
-                    X=Xtr,
-                    Y=Ytr,
-                    alpha_neuronal=best_alpha_n,
-                    alpha_exogenous=best_alpha_e,
-                    partition_info=partition
-                )
-                Yhat = model.predict(Xte)
-                test_r2 = r2_score(Yte, Yhat, multioutput='uniform_average')
-                model_summary = {
-                    'coef_shape': tuple(model.coef_.shape),
-                    'alpha_neuronal': float(best_alpha_n),
-                    'alpha_exogenous': float(best_alpha_e),
-                }
+            # Fit and evaluate
+            train_r2, test_r2, overfit_gap, partition, model_summary = _fit_eval_overfitting(
+                Z, X_exog_full, train_idx, test_idx, p, best_alpha_n, best_alpha_e
+            )
 
             if progress:
-                print(f"  → Outer {outer_idx} | p={p} | test R² = {test_r2:.4f}")
+                print(f"  → Outer {outer_idx} | p={p} | train R² = {train_r2:.4f} | "
+                      f"test R² = {test_r2:.4f} | gap(train-test) = {overfit_gap:.4f}")
 
             # Store fold record
             fold_records[outer_idx] = {
@@ -789,26 +477,45 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                     'exogenous': float(best_alpha_e),
                 },
                 'hyperopt_details': inner_info,
+                'train_r2': float(train_r2) if np.isfinite(train_r2) else np.nan,
                 'test_r2': float(test_r2) if np.isfinite(test_r2) else np.nan,
-                'model': model_summary,  # keep lightweight summary (coeffs can be huge)
+                'overfitting_score': float(overfit_gap) if np.isfinite(overfit_gap) else np.nan,
+                'model': model_summary,
             }
 
             test_r2_list.append(test_r2)
+            train_r2_list.append(train_r2)
+            overfit_gap_list.append(overfit_gap)
 
         # Per-p summary
-        mean_r2 = float(np.nanmean(test_r2_list)) if len(test_r2_list) else np.nan
-        std_r2 = float(np.nanstd(test_r2_list)) if len(test_r2_list) else np.nan
+        mean_test_r2 = float(np.nanmean(test_r2_list)) if test_r2_list else np.nan
+        std_test_r2 = float(np.nanstd(test_r2_list)) if test_r2_list else np.nan
+        mean_train_r2 = float(np.nanmean(train_r2_list)) if train_r2_list else np.nan
+        std_train_r2 = float(np.nanstd(train_r2_list)) if train_r2_list else np.nan
+        mean_gap = float(np.nanmean(overfit_gap_list)) if overfit_gap_list else np.nan
+        std_gap = float(np.nanstd(overfit_gap_list)) if overfit_gap_list else np.nan
 
         results['outer_folds'][p] = fold_records
         results['summary'][p] = {
-            'mean_test_r2': mean_r2,
-            'std_test_r2': std_r2,
+            'mean_test_r2': mean_test_r2,
+            'std_test_r2': std_test_r2,
+            'mean_train_r2': mean_train_r2,
+            'std_train_r2': std_train_r2,
+            'mean_overfitting_gap': mean_gap,
+            'std_overfitting_gap': std_gap,
             'n_folds': int(len(test_r2_list)),
+            'overfitting_severity': (
+                'high' if (mean_gap is not np.nan and mean_gap > 0.1)
+                else 'moderate' if (mean_gap is not np.nan and mean_gap > 0.05)
+                else 'low'
+            )
         }
-
         if progress:
-            print(f"\n=== Summary p={p}: mean R²={mean_r2:.4f} ± {std_r2:.4f} "
-                  f"(n={len(test_r2_list)}) ===")
+            print(f"\n=== Summary p={p} ===")
+            print(f"  Train R²: {mean_train_r2:.4f} ± {std_train_r2:.4f}")
+            print(f"  Test  R²: {mean_test_r2:.4f} ± {std_test_r2:.4f}")
+            print(f"  Gap (train - test): {mean_gap:.4f} ± {std_gap:.4f} "
+                  f"[{results['summary'][p]['overfitting_severity']} overfitting]")
 
     if progress:
         print("\nDone.")
