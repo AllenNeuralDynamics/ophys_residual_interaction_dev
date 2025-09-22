@@ -6,6 +6,42 @@
 			"mount": "multiplane-ophys_755252_2024-12-16_11-32-36_ctl-vb-design-matrix_2025-09-17_03-22-24"
 		},
 		{
+			"id": "01fd8e4e-b0b5-4d86-aa2e-a8eef8bf0f27",
+			"mount": "multiplane-ophys_767022_2025-02-18_09-25-12_ctl-vb-design-matrix_2025-09-17_03-48-46"
+		},
+		{
+			"id": "046dbce5-f64d-4212-813e-cb7b1e3c81b5",
+			"mount": "ROICat_cross-session-matching_755252_all_250731"
+		},
+		{
+			"id": "08533fcb-0d45-41cf-999f-575737548d81",
+			"mount": "multiplane-ophys_782149_2025-04-16_09-36-19_ctl-vb-design-matrix_2025-09-18_07-03-06"
+		},
+		{
+			"id": "09d3778d-2823-4c98-993f-f03983fb1f36",
+			"mount": "multiplane-ophys_767022_2025-02-20_09-23-25_ctl-vb-design-matrix_2025-09-17_03-52-05"
+		},
+		{
+			"id": "40f87034-1c97-4c4d-aea4-74beec4a5bcc",
+			"mount": "ROICat_temp_755252_new_ophys_with_old_ophys"
+		},
+		{
+			"id": "40f8b385-7819-4d0e-88f6-3964f9a70671",
+			"mount": "multiplane-ophys_755252_2024-12-17_08-56-37_ctl-vb-design-matrix_2025-09-17_03-24-04"
+		},
+		{
+			"id": "767928eb-a122-4b17-b6e2-6d145f264414",
+			"mount": "multiplane-ophys_755252_2024-12-19_11-34-11_ctl-vb-design-matrix_2025-09-17_03-24-21"
+		},
+		{
+			"id": "8a66b73c-5729-4c52-8845-60d527232f9d",
+			"mount": "multiplane-ophys_782149_2025-04-08_09-28-39_ctl-vb-design-matrix_2025-09-18_07-06-34"
+		},
+		{
+			"id": "9cc91d13-174f-4b87-99b9-e6d4b6e61934",
+			"mount": "multiplane-ophys_767022_2025-02-08_09-34-15_ctl-vb-design-matrix_2025-09-17_03-47-35"
+		},
+		{
 			"id": "a5827c34-40c5-42e9-b313-177375808914",
 			"mount": "stimuli"
 		},
@@ -14,8 +50,28 @@
 			"mount": "multiplane-ophys_755252_2024-12-16_11-32-36_processed_2025-09-05_14-45-40"
 		},
 		{
+			"id": "c54c598b-0e7f-432a-89a4-3f7c97850f2a",
+			"mount": "multiplane-ophys_782149_2025-04-29_09-15-23_ctl-vb-design-matrix_2025-09-18_07-06-20"
+		},
+		{
+			"id": "ccfcdad6-bc72-42e6-8b6d-4f5d73981734",
+			"mount": "ROICat_temp_767022_new_ophys_with_old_ophys"
+		},
+		{
+			"id": "cd138a1a-eb48-4f8c-81fe-4cf2e2e15288",
+			"mount": "multiplane-ophys_767022_2025-02-26_09-48-20_ctl-vb-design-matrix_2025-09-17_03-50-25"
+		},
+		{
+			"id": "d09b7bed-e50e-4560-b8a8-0956f6b775fd",
+			"mount": "multiplane-ophys_755252_2024-12-06_11-13-10_ctl-vb-design-matrix_2025-09-17_03-18-36"
+		},
+		{
 			"id": "d60f375c-0421-456a-8257-3dd6191a04be",
 			"mount": "multiplane-ophys_755252_2024-12-16_11-32-36"
+		},
+		{
+			"id": "f0f92b33-59bb-44c7-b30f-8e62fc12857b",
+			"mount": "ROICat_cross-session-matching_767022_all_250731"
 		},
 		{
 			"id": "f481f34d-9cb8-41df-a64c-636a3b86236d",

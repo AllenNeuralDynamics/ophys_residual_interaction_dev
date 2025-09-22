@@ -4,11 +4,21 @@ import xarray as xr
 import numpy as np
 from itertools import product
 import matplotlib.pyplot as plt
+import pickle
 
 DATA_DIR = Path("/root/capsule/data")
 
-def load_data(session_key, data_type='events'):
+def load_data(session_key, data_type='events', dm_version=None):
     dm_dir = next(DATA_DIR.glob(f"multiplane-ophys_{session_key}_*_ctl-vb-design-matrix_*"))
+    if dm_version is not None:
+        # check the version and load only when the version matches
+        processing_json_fn = dm_dir / "processing.json"
+        with open(processing_json_fn, 'r') as f:
+            processing_info = json.load(f)
+        version = processing_info['processing_pipeline']['data_processes']['parameters']['version']
+        if version != dm_version:
+            raise ValueError(f"Design matrix version mismatch: expected {dm_version}, found {version}.")
+
     dm_path = dm_dir / "design_matrix.nc"
     design_matrix = xr.open_dataarray(dm_path)
 
@@ -52,6 +62,16 @@ def get_eye_tracking_procotol(session_key):
     processing_parameters = get_design_matrix_processing_parameters(session_key)
     eye_tracking_protocol = processing_parameters['eye_tracking_protocol']
     return eye_tracking_protocol
+
+
+def save_results_pickle(results, filename):
+    with open(filename, 'wb') as f:
+        pickle.dump(results, f)
+
+def load_results_pickle(filename):
+    with open(filename, 'rb') as f:
+        results = pickle.load(f)
+    return results
 
 
 def set_contig_bins(num_frames, ophys_frame_rate, contig_length_s=10):    

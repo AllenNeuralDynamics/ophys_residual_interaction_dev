@@ -141,11 +141,85 @@ def _fit_eval_overfitting(X_neural_std, X_exog_std, train_idx, test_idx, p, alph
     train_r2 = r2_score(Ytr, Ytr_hat, multioutput='uniform_average')
     test_r2 = r2_score(Yte, Yte_hat, multioutput='uniform_average')
     gap = train_r2 - test_r2
+
+    # ---- New: variance explained decomposition on test set ----
+    coef = model.coef_  # (D, N_targets)
+    neur_slice = part['neuronal']
+    exog_slice = part['exogenous']
+    D_neur = neur_slice.stop - neur_slice.start
+    N_targets = Yte.shape[1]
+    # Infer p_check to guard consistency
+    p_check = D_neur // N_targets if N_targets > 0 else 0
+    if p_check != p:
+        # Fallback: recompute p from length
+        p_eff = p_check
+    else:
+        p_eff = p
+
+    # Initialize prediction components
+    Yhat_exog = np.zeros_like(Yte)
+    if exog_slice.stop - exog_slice.start > 0:
+        X_exog_te = Xte[:, exog_slice]
+        B_exog = coef[:, exog_slice]
+        Yhat_exog = X_exog_te @ B_exog.T
+        exog_r2 = r2_score(Yte, Yhat_exog, multioutput='uniform_average')
+    else:
+        exog_r2 = np.nan
+
+    X_neur_te = Xte[:, neur_slice] if D_neur > 0 else np.zeros((Xte.shape[0], 0))
+    B_neur = coef[:, neur_slice] if D_neur > 0 else np.zeros((0, N_targets))
+    Yhat_neur_all = X_neur_te @ B_neur.T if D_neur > 0 else np.zeros_like(Yte)
+    neur_all_r2 = r2_score(Yte, Yhat_neur_all, multioutput='uniform_average') if D_neur > 0 else np.nan
+
+    # Self vs other history
+    Yhat_self = np.zeros_like(Yte)
+    Yhat_other = np.zeros_like(Yte)
+    if D_neur > 0 and p_eff > 0:
+        for j in range(N_targets):
+            # Columns for self history across all lags
+            self_cols = [neur_slice.start + lag * N_targets + j for lag in range(p_eff)]
+            # Other neuron history columns (all neuronal minus self_cols)
+            # Efficient mask construction
+            # Compute contributions
+            if self_cols:
+                X_self = Xte[:, self_cols]
+                B_self = coef[j, self_cols]
+                Yhat_self[:, j] = X_self @ B_self.T
+            # Other neurons: all neuronal columns except self_cols
+            other_cols = []
+            base_start = neur_slice.start
+            for lag in range(p_eff):
+                lag_block_start = base_start + lag * N_targets
+                for k in range(N_targets):
+                    if k == j:
+                        continue
+                    other_cols.append(lag_block_start + k)
+            if other_cols:
+                X_other = Xte[:, other_cols]
+                B_other = coef[j, other_cols]
+                Yhat_other[:, j] = X_other @ B_other.T
+        self_r2 = r2_score(Yte, Yhat_self, multioutput='uniform_average')
+        other_r2 = r2_score(Yte, Yhat_other, multioutput='uniform_average')
+    else:
+        self_r2 = np.nan
+        other_r2 = np.nan
+
+    variance_expl = {
+        'exogenous': float(exog_r2) if np.isfinite(exog_r2) else np.nan,
+        'neuronal_all': float(neur_all_r2) if np.isfinite(neur_all_r2) else np.nan,
+        'self_history': float(self_r2) if np.isfinite(self_r2) else np.nan,
+        'other_neurons': float(other_r2) if np.isfinite(other_r2) else np.nan
+    }
+    # -----------------------------------------------------------
+
     return train_r2, test_r2, gap, part, {
+        'coeff': model.coef_.tolist(),
+        'Yhat': Yte_hat.tolist(),
         'coef_shape': tuple(model.coef_.shape),
         'alpha_neuronal': float(alpha_n),
         'alpha_exogenous': float(alpha_e),
-        'solver_log': getattr(model, 'training_log', None)
+        'solver_log': getattr(model, 'training_log', None),
+        'variance_explained': variance_expl
     }
 
 # Validation helpers
@@ -310,6 +384,8 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
         reg_dim = 'regressor'
     elif 'feature' in design_matrix.dims:
         reg_dim = 'feature'
+    elif 'weights' in design_matrix.dims:
+        reg_dim = 'weights'
     else:
         non_time_dims = [d for d in design_matrix.dims if d != 'timestamps']
         if len(non_time_dims) != 1:
@@ -342,15 +418,17 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
         if progress:
             print(f"\n=== Evaluating p={p} ===")
         test_r2_list, train_r2_list, overfit_gap_list = [], [], []
+        # collect variance explained components
+        ve_exog_list, ve_neur_all_list, ve_self_list, ve_other_list = [], [], [], []
         fold_records = {}
         
-        # NEW: overall outer-fold progress bar
+        # overall outer-fold progress bar
         outer_keys = sorted(frame_nested_folds.keys())
         outer_pbar = tqdm(total=len(outer_keys),
                           desc=f"p={p} | Outer folds",
                           leave=False) if progress else None
     
-        for outer_idx in sorted(frame_nested_folds.keys()):
+        for outer_idx in outer_keys:
             fold = frame_nested_folds[outer_idx]
             train_idx = np.array(fold['train'], dtype=int)
             test_idx = np.array(fold['test'], dtype=int)
@@ -390,7 +468,7 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                     outer_idx=outer_idx
                 )
     
-            train_r2, test_r2, gap, _, model_summary = _fit_eval_overfitting(
+            train_r2, test_r2, gap, part, model_summary = _fit_eval_overfitting(
                 neural_std, exog_std, train_idx, test_idx, p, best_alpha_n, best_alpha_e
             )
             if progress:
@@ -411,11 +489,20 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                     'neuronal_std': neural_sd.tolist(),
                     'exogenous_mean': exog_mu.tolist(),
                     'exogenous_std': exog_sd.tolist()
-                }
+                },
+                # New: per-fold variance explained groups
+                'variance_explained': model_summary.get('variance_explained', {})
             }
             test_r2_list.append(test_r2)
             train_r2_list.append(train_r2)
             overfit_gap_list.append(gap)
+            
+            # Append variance explained components
+            ve = model_summary.get('variance_explained', {})
+            ve_exog_list.append(ve.get('exogenous', np.nan))
+            ve_neur_all_list.append(ve.get('neuronal_all', np.nan))
+            ve_self_list.append(ve.get('self_history', np.nan))
+            ve_other_list.append(ve.get('other_neurons', np.nan))
             
             if outer_pbar:
                 outer_pbar.update(1)
@@ -434,7 +521,20 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                     else 'high' if mean_gap > 0.1
                     else 'moderate' if mean_gap > 0.05
                     else 'low')
-    
+        # New: compute means/stds for variance explained groups
+        ve_mean = {
+            'exogenous': float(np.nanmean(ve_exog_list)) if ve_exog_list else np.nan,
+            'neuronal_all': float(np.nanmean(ve_neur_all_list)) if ve_neur_all_list else np.nan,
+            'self_history': float(np.nanmean(ve_self_list)) if ve_self_list else np.nan,
+            'other_neurons': float(np.nanmean(ve_other_list)) if ve_other_list else np.nan,
+        }
+        ve_std = {
+            'exogenous': float(np.nanstd(ve_exog_list)) if ve_exog_list else np.nan,
+            'neuronal_all': float(np.nanstd(ve_neur_all_list)) if ve_neur_all_list else np.nan,
+            'self_history': float(np.nanstd(ve_self_list)) if ve_self_list else np.nan,
+            'other_neurons': float(np.nanstd(ve_other_list)) if ve_other_list else np.nan,
+        }
+
         results['outer_folds'][p] = fold_records
         results['summary'][p] = {
             'mean_test_r2': mean_test_r2,
@@ -444,8 +544,13 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
             'mean_overfitting_gap': mean_gap,
             'std_overfitting_gap': std_gap,
             'n_folds': int(len(test_r2_list)),
-            'overfitting_severity': severity
+            'overfitting_severity': severity,
+            'variance_explained_mean': ve_mean,
+            'variance_explained_std': ve_std
         }
+        results['config']['coeff_partition_info'] = part  # from last fold, should be consistent across all
+        # add coefficients names
+        
         if progress:
             print(f"\n=== Summary p={p} ===")
             print(f"  Train R²: {mean_train_r2:.4f} ± {std_train_r2:.4f}")
@@ -454,6 +559,12 @@ def run_mvarx_nested_cv(activity_traces: xr.DataArray,
                 print(f"  Gap (train - test): {mean_gap:.4f} ± {std_gap:.4f} [{severity} overfitting]")
             else:
                 print("  Gap (train - test): nan (insufficient data)")
+            # Print new variance explained summary
+            print("  Variance explained (R² components):")
+            print(f"    Exogenous:      {ve_mean['exogenous']:.4f} ± {ve_std['exogenous']:.4f}")
+            print(f"    Neuronal (all): {ve_mean['neuronal_all']:.4f} ± {ve_std['neuronal_all']:.4f}")
+            print(f"    Self history:   {ve_mean['self_history']:.4f} ± {ve_std['self_history']:.4f}")
+            print(f"    Other neurons:  {ve_mean['other_neurons']:.4f} ± {ve_std['other_neurons']:.4f}")
     
     if progress:
         print("\nDone.")

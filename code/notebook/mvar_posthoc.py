@@ -126,6 +126,26 @@ def _build_xy(Z: np.ndarray, indices: np.ndarray, p: int=1):
     Y = Z[targs,   :]
     return X, Y
 
+
+def _build_xy_allow_cross(Z: np.ndarray, indices: np.ndarray, p: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Build X,Y for given target indices allowing lags from anywhere in the session.
+    Returns X, Y, targets_used.
+    """
+    if p == 0:
+        targets = np.array(indices, dtype=int)
+        return np.empty((targets.size, 0)), Z[targets], targets
+    valid = [t for t in indices if t - p >= 0]  # only need lags inside global range
+    if not valid:
+        return np.empty((0, p * Z.shape[1])), np.empty((0, Z.shape[1])), np.array([], dtype=int)
+    targets = np.array(valid, dtype=int)
+    N = Z.shape[1]
+    X_blocks = [Z[targets - k, :] for k in range(1, p + 1)]
+    X = np.concatenate(X_blocks, axis=1)
+    Y = Z[targets, :]
+    return X, Y, targets
+
+
 def edge_ablation_importance(activity_traces: xr.DataArray,
                              frame_nested_folds: Dict[int, Dict],
                              results: Dict,
