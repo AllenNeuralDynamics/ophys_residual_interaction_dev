@@ -310,6 +310,121 @@ def add_pcs_to_design(
 
     return X_aug_std, regressor_labels_aug, coeff_partition_update, pc_block
 
+def build_leave_one_out_population_mean(
+    Y_std: np.ndarray,
+    train_idx: np.ndarray
+) -> Tuple[List[np.ndarray], Dict]:
+    """
+    For each neuron i, compute mean of all OTHER neurons (already standardized),
+    then z-score that mean using train subset (scalar per neuron).
+    Returns list length N of (T,1) arrays and metadata block.
+    """
+    T, N = Y_std.shape
+    feats = []
+    meta = {
+        'mode': 'leave_one_out',
+        'description': 'Population mean excluding self (standardized inputs).',
+        'regressor_label': 'population_mean'
+    }
+    for i in range(N):
+        mask = np.ones(N, dtype=bool); mask[i] = False
+        pm_raw = np.nanmean(Y_std[:, mask], axis=1)  # (T,)
+        mu = pm_raw[train_idx].mean()
+        sd = pm_raw[train_idx].std(ddof=0)
+        if sd == 0: sd = 1.0
+        pm_std = (pm_raw - mu) / sd
+        feats.append(pm_std[:, None])
+    return feats, meta
+
+
+def build_leave_one_out_pc_features(
+    Y_std: np.ndarray,
+    train_idx: np.ndarray,
+    test_idx: np.ndarray,
+    n_PCs: int,
+    progress: bool = False
+) -> Tuple[List[np.ndarray], Dict]:
+    """
+    For each neuron i, fit PCA on population excluding neuron i (using outer-train rows only),
+    transform ALL timestamps, z-score PC scores by outer-train indices, and store (T, K) array.
+    Returns:
+      pc_features_per_cell : list length N with arrays (T, K)
+      pc_block             : aggregate info (mode='leave_one_out')
+    """
+    if n_PCs is None or n_PCs <= 0:
+        return [], {
+            'mode': 'leave_one_out',
+            'n_PCs_used': 0,
+            'pc_regressor_labels': [],
+            'train_explained_variance_ratio_mean': [],
+            'test_explained_variance_ratio_mean': [],
+            'pc_normalization': {}
+        }
+
+    T, N = Y_std.shape
+    K_feasible = int(min(n_PCs, max(1, N - 1), len(train_idx)))
+    if K_feasible <= 0:
+        return [], {
+            'mode': 'leave_one_out',
+            'n_PCs_used': 0,
+            'pc_regressor_labels': [],
+            'train_explained_variance_ratio_mean': [],
+            'test_explained_variance_ratio_mean': [],
+            'pc_normalization': {}
+        }
+
+    pc_features_per_cell: List[np.ndarray] = [None] * N
+    ve_train_all = []
+    ve_test_all = []
+    pc_labels = [f"PC_{i+1}" for i in range(K_feasible)]
+
+    for i in range(N):
+        # Exclude neuron i
+        mask_cols = np.ones(N, dtype=bool)
+        mask_cols[i] = False
+        Y_sub = Y_std[:, mask_cols]
+
+        # Fit PCA on outer-train subset
+        pca = PCA(n_components=K_feasible, svd_solver='full')
+        pca.fit(Y_sub[train_idx, :])
+        Z_all_raw = pca.transform(Y_sub)  # (T, K)
+
+        # Z-score PC scores using outer-train indices
+        Z_all_std, z_mu, z_sd = _zscore_columns(Z_all_raw, train_idx)
+        pc_features_per_cell[i] = Z_all_std  # (T, K)
+
+        # Variance explained train (from PCA object)
+        ve_train = pca.explained_variance_ratio_.astype(float)
+        cum_train = np.cumsum(ve_train)
+
+        # Test variance explained (exclude cell i in test set as well)
+        total_var_test = float(np.sum(np.var(Y_sub[test_idx, :], axis=0, ddof=0)))
+        ev_test = np.var(Z_all_raw[test_idx, :], axis=0, ddof=0)
+        if total_var_test > 0:
+            ve_test = (ev_test / total_var_test).astype(float)
+        else:
+            ve_test = np.zeros(K_feasible, dtype=float)
+
+        ve_train_all.append(ve_train)
+        ve_test_all.append(ve_test)
+
+    ve_train_all = np.vstack(ve_train_all)  # (N,K)
+    ve_test_all = np.vstack(ve_test_all)    # (N,K)
+
+    pc_block = {
+        'mode': 'leave_one_out',
+        'n_PCs_used': K_feasible,
+        'pc_regressor_labels': pc_labels,
+        'train_explained_variance_ratio_mean': np.nanmean(ve_train_all, axis=0).tolist(),
+        'test_explained_variance_ratio_mean': np.nanmean(ve_test_all, axis=0).tolist(),
+        'train_explained_variance_ratio_per_cell': ve_train_all.tolist(),
+        'test_explained_variance_ratio_per_cell': ve_test_all.tolist()
+    }
+    if progress:
+        print(f"     LOO-PCA: PCs used: {K_feasible} | mean train cum-VE={np.cumsum(np.nanmean(ve_train_all,0))[-1]:.3f}")
+
+    return pc_features_per_cell, pc_block
+
 
 # --- Main GLM nested CV ---
 def run_glm_nested_cv(activity_traces: xr.DataArray,
@@ -322,6 +437,9 @@ def run_glm_nested_cv(activity_traces: xr.DataArray,
                       n_initial_samples: int = 6,
                       n_bo_iterations: int = 12,
                       n_PCs: int = 0,
+                      pca_leave_one_out: bool = False,
+                      add_population_mean: bool = False,
+                      population_mean_leave_one_out: bool = False,
                       progress: bool = True) -> Dict:
     """
     Nested CV GLM using only design_matrix (already contains any temporal structure).
@@ -396,6 +514,9 @@ def run_glm_nested_cv(activity_traces: xr.DataArray,
             'labels': {'cell_roi_id': cell_roi_labels, reg_dim: regressor_labels_base},
             'regressor_dim': reg_dim,
             'n_PCs_requested': int(n_PCs),
+            'pca_leave_one_out': bool(pca_leave_one_out),
+            'add_population_mean': bool(add_population_mean),
+            'population_mean_leave_one_out': bool(population_mean_leave_one_out),
             'coeff_partition_info': {'exogenous': {'start': 0, 'stop': X_full.shape[1]}}
         },
         'outer_folds': {},
@@ -423,75 +544,247 @@ def run_glm_nested_cv(activity_traces: xr.DataArray,
         Y_std, y_mu, y_sd = _zscore_columns(Y_full, train_idx)
         X_std, x_mu, x_sd = _zscore_columns(X_full, train_idx)
 
-        # add PCs via helper (no-op if n_PCs==0)
-        X_aug_std, regressor_labels, coeff_part_update, pc_block = add_pcs_to_design(
-            Y_std=Y_std,
-            X_std=X_std,
-            train_idx=train_idx,
-            test_idx=test_idx,
-            n_PCs=n_PCs,
-            base_regressor_labels=regressor_labels_base,
-            progress=progress
-        )
-        coeff_partition_info = {'exogenous': {'start': 0, 'stop': X_std.shape[1]}, **coeff_part_update}
+        # Decide if we need per-cell design matrices (any LOO feature)
+        use_per_cell_design = pca_leave_one_out or (add_population_mean and population_mean_leave_one_out)
 
-        # Hyperopt on augmented design
-        if not per_neuron_alpha:
-            # ---- shared α path (unchanged behavior) ----
-            best_alpha, inner_info = _select_alpha(
-                inner_folds=inner_folds,
-                activity_std=Y_std,
-                design_std=X_aug_std,
-                method=('grid' if hyperopt_method=='grid' else 'bayesian'),
-                alpha_grid=alpha_grid,
-                alpha_bounds=alpha_bounds,
-                n_initial_samples=n_initial_samples,
-                n_iterations=n_bo_iterations,
-                progress=progress,
-                outer_idx=outer_idx
+        # Prepare feature blocks
+        loo_popmean_features = None
+        loo_popmean_block = None
+        if add_population_mean:
+            if population_mean_leave_one_out:
+                loo_popmean_features, loo_popmean_block = build_leave_one_out_population_mean(Y_std, train_idx)
+            else:
+                # Global population mean column
+                pm_raw = np.nanmean(Y_std, axis=1)
+                pm_mu = pm_raw[train_idx].mean()
+                pm_sd = pm_raw[train_idx].std(ddof=0)
+                if pm_sd == 0: pm_sd = 1.0
+                pm_std = (pm_raw - pm_mu) / pm_sd
+                X_std = np.hstack([X_std, pm_std[:, None]])
+                regressor_labels_base = regressor_labels_base + ['population_mean']
+
+        # PCA feature preparation
+        pc_block = {}
+        pc_features_list = None
+        global_pc_matrix = None
+        pc_labels = []
+        if pca_leave_one_out and n_PCs > 0:
+            pc_features_list, pc_block = build_leave_one_out_pc_features(
+                Y_std=Y_std, train_idx=train_idx, test_idx=test_idx,
+                n_PCs=n_PCs, progress=progress
             )
-            # Fit with shared α via SVD (fast) or your existing solver
-            U, S, V = _svd_fit_objects(X_aug_std[train_idx, :])
-            coef = _ridge_coef_shared_alpha_from_svd(U, S, V, Y_std[train_idx, :], best_alpha)
-            alphas_for_fold = None
+            pc_labels = [f"PC_{i+1}" for i in range(pc_block['n_PCs_used'])]
+        elif (not pca_leave_one_out) and n_PCs > 0:
+            # Global PCA (will append later if not per-cell design)
+            X_aug_tmp, reg_labels_tmp, coeff_part_update_tmp, pc_block = add_pcs_to_design(
+                Y_std=Y_std,
+                X_std=X_std,
+                train_idx=train_idx,
+                test_idx=test_idx,
+                n_PCs=n_PCs,
+                base_regressor_labels=regressor_labels_base,
+                progress=progress
+            )
+            # Separate appended PCs (last K columns) for potential per-cell path when only population mean is LOO
+            if use_per_cell_design and not pca_leave_one_out:
+                K_used = pc_block.get('n_PCs_used', 0)
+                if K_used > 0:
+                    global_pc_matrix = X_aug_tmp[:, -K_used:]    # (T,K)
+                    pc_labels = [f"PC_{i+1}" for i in range(K_used)]
+                X_std = X_aug_tmp[:, :X_std.shape[1]]  # keep base (without PCs) for uniform handling
+            else:
+                # Not per-cell path: adopt augmented matrix directly
+                X_aug_std = X_aug_tmp
+                regressor_labels = reg_labels_tmp
+        # Build per-cell design matrices if required
+        per_cell_design_matrices = None
+        coeff_partition_info = {'exogenous': {'start': 0, 'stop': X_std.shape[1]}}
+        if use_per_cell_design:
+            regressor_labels = list(regressor_labels_base)
+            start_idx = X_std.shape[1]
+            # If population mean LOO
+            if add_population_mean and population_mean_leave_one_out:
+                coeff_partition_info['population_mean'] = {'start': start_idx, 'stop': start_idx + 1}
+                regressor_labels += ['population_mean']
+                start_idx += 1
+            # PC block partitions
+            if pca_leave_one_out and n_PCs > 0:
+                K_used = pc_block['n_PCs_used']
+                if K_used > 0:
+                    coeff_partition_info['pca'] = {'start': start_idx, 'stop': start_idx + K_used}
+                    regressor_labels += pc_labels
+            elif (not pca_leave_one_out) and global_pc_matrix is not None:
+                K_used = global_pc_matrix.shape[1]
+                if K_used > 0:
+                    coeff_partition_info['pca'] = {'start': start_idx, 'stop': start_idx + K_used}
+                    regressor_labels += pc_labels
+            # Assemble per-cell matrices
+            Ncells = Y_std.shape[1]
+            per_cell_design_matrices = []
+            # Rebuild regressor_labels from scratch to avoid leakage
+            regressor_labels = list(regressor_labels_base)
+            if add_population_mean and population_mean_leave_one_out:
+                if 'population_mean' not in regressor_labels:
+                    regressor_labels.append('population_mean')
+            if (pca_leave_one_out and n_PCs > 0 and pc_block.get('n_PCs_used', 0) > 0) \
+               or ((not pca_leave_one_out) and global_pc_matrix is not None):
+                for lbl in pc_labels:
+                    if lbl not in regressor_labels:
+                        regressor_labels.append(lbl)
+            for i in range(Ncells):
+                Xi_parts = [X_std]
+                if add_population_mean and population_mean_leave_one_out:
+                    Xi_parts.append(loo_popmean_features[i])  # (T,1)
+                if pca_leave_one_out and n_PCs > 0:
+                    Xi_parts.append(pc_features_list[i])      # (T,K)
+                elif (not pca_leave_one_out) and global_pc_matrix is not None:
+                    Xi_parts.append(global_pc_matrix)         # (T,K shared)
+                per_cell_design_matrices.append(np.hstack(Xi_parts))
         else:
-            # ---- per-neuron α path (grid CV via SVD) ----
-            best_alphas_vec, inner_info = _select_alphas_per_neuron_grid(
-                inner_folds, Y_std, X_aug_std, np.asarray(alpha_grid), progress=progress, outer_idx=outer_idx
-            )
-            U, S, V = _svd_fit_objects(X_aug_std[train_idx, :])
-            coef = _ridge_coef_per_neuron_alpha_from_svd(U, S, V, Y_std[train_idx, :], best_alphas_vec)
-            best_alpha = np.nan  # not used in this mode
-            alphas_for_fold = best_alphas_vec.tolist()
+            # Global path without per-cell unique features
+            if n_PCs > 0 and not pca_leave_one_out:
+                # X_aug_std & regressor_labels should have been produced by add_pcs_to_design earlier
+                X_std = X_aug_std
+                # regressor_labels already includes base + (optional population_mean) + PCs
+                if pc_block.get('n_PCs_used', 0) > 0 and 'pca' not in coeff_partition_info:
+                    # Derive partition if not stored
+                    k_used = pc_block['n_PCs_used']
+                    coeff_partition_info['pca'] = {
+                        'start': X_std.shape[1] - k_used,
+                        'stop': X_std.shape[1]
+                    }
+            else:
+                # No PCs added globally
+                regressor_labels = list(regressor_labels_base)
+                # population_mean already appended to regressor_labels_base earlier if global version used
 
-        # Predictions / R²
-        Xtr = X_aug_std[train_idx, :]; Ytr = Y_std[train_idx, :]
-        Xte = X_aug_std[test_idx, :];  Yte = Y_std[test_idx, :]
-        Yhat_tr = Xtr @ coef.T
-        Yhat_te = Xte @ coef.T
-        train_r2_vec = _r2_per_neuron(Ytr, Yhat_tr)
-        test_r2_vec  = _r2_per_neuron(Yte, Yhat_te)
-        train_r2 = float(np.nanmean(train_r2_vec))
-        test_r2  = float(np.nanmean(test_r2_vec))
-        gap = float(train_r2 - test_r2)
+        # ---- Hyperparameter selection & fitting ----
+        if per_cell_design_matrices is not None:
+            Ncells = Y_std.shape[1]
+            # Shared alpha CV
+            if not per_neuron_alpha:
+                alpha_scores = []
+                for a in alpha_grid:
+                    fold_scores = []
+                    for inner in inner_folds:
+                        tr_in = np.asarray(inner['train'], dtype=int)
+                        va_in = np.asarray(inner['validation'], dtype=int)
+                        if tr_in.size == 0 or va_in.size == 0: continue
+                        per_scores = []
+                        for n_idx in range(Ncells):
+                            Xn = per_cell_design_matrices[n_idx]
+                            coef_n = _fit_ridge(Xn[tr_in, :], Y_std[tr_in, n_idx:n_idx+1], a)
+                            yhat = (Xn[va_in, :] @ coef_n.T).ravel()
+                            r2 = _r2_per_neuron(Y_std[va_in, n_idx][:, None], yhat[:, None])[0]
+                            if np.isfinite(r2): per_scores.append(r2)
+                        if per_scores: fold_scores.append(np.mean(per_scores))
+                    alpha_scores.append(np.mean(fold_scores) if fold_scores else -np.inf)
+                best_alpha = float(alpha_grid[int(np.nanargmax(alpha_scores))])
+                inner_info = {
+                    'mode': 'shared_alpha_per_cell_design',
+                    'alpha_grid': alpha_grid.tolist(),
+                    'mean_scores': alpha_scores
+                }
+                alphas_vec = np.full(Ncells, best_alpha, dtype=float)
+                alphas_for_fold = None
+            else:
+                alphas_vec = np.zeros(Ncells, dtype=float)
+                per_cell = []
+                for n_idx in range(Ncells):
+                    Xn = per_cell_design_matrices[n_idx]
+                    scores_alpha = []
+                    for a in alpha_grid:
+                        fs = []
+                        for inner in inner_folds:
+                            tr_in = np.asarray(inner['train'], dtype=int)
+                            va_in = np.asarray(inner['validation'], dtype=int)
+                            if tr_in.size == 0 or va_in.size == 0: continue
+                            coef_n = _fit_ridge(Xn[tr_in, :], Y_std[tr_in, n_idx:n_idx+1], a)
+                            yhat = (Xn[va_in, :] @ coef_n.T).ravel()
+                            r2 = _r2_per_neuron(Y_std[va_in, n_idx][:, None], yhat[:, None])[0]
+                            if np.isfinite(r2): fs.append(r2)
+                        scores_alpha.append(np.mean(fs) if fs else -np.inf)
+                    best_a = float(alpha_grid[int(np.nanargmax(scores_alpha))])
+                    alphas_vec[n_idx] = best_a
+                    per_cell.append({'cell_index': int(n_idx), 'best_alpha': best_a, 'scores': scores_alpha})
+                inner_info = {'mode': 'per_neuron_alpha_per_cell_design',
+                              'alpha_grid': alpha_grid.tolist(),
+                              'per_cell': per_cell}
+                best_alpha = np.nan
+                alphas_for_fold = alphas_vec.tolist()
 
-        # Unstandardize preds for stitched residuals
+            # Fit final per-cell models
+            D_aug = per_cell_design_matrices[0].shape[1]
+            coef = np.zeros((Ncells, D_aug), dtype=float)
+            Yhat_tr = np.zeros((len(train_idx), Ncells))
+            Yhat_te = np.zeros((len(test_idx), Ncells))
+            for n_idx in range(Ncells):
+                Xn = per_cell_design_matrices[n_idx]
+                a = alphas_vec[n_idx]
+                coef_n = _fit_ridge(Xn[train_idx, :], Y_std[train_idx, n_idx:n_idx+1], a)
+                coef[n_idx, :] = coef_n[0]
+                Yhat_tr[:, n_idx] = (Xn[train_idx, :] @ coef_n.T).ravel()
+                Yhat_te[:, n_idx] = (Xn[test_idx, :] @ coef_n.T).ravel()
+
+            train_r2_vec = _r2_per_neuron(Y_std[train_idx, :], Yhat_tr)
+            test_r2_vec  = _r2_per_neuron(Y_std[test_idx, :], Yhat_te)
+            train_r2 = float(np.nanmean(train_r2_vec))
+            test_r2  = float(np.nanmean(test_r2_vec))
+            gap = float(train_r2 - test_r2)
+        else:
+            # Global design hyperopt (reuse existing paths)
+            if not per_neuron_alpha:
+                best_alpha, inner_info = _select_alpha(
+                    inner_folds=inner_folds,
+                    activity_std=Y_std,
+                    design_std=X_std,
+                    method=('grid' if hyperopt_method=='grid' else 'bayesian'),
+                    alpha_grid=alpha_grid,
+                    alpha_bounds=alpha_bounds,
+                    n_initial_samples=n_initial_samples,
+                    n_iterations=n_bo_iterations,
+                    progress=progress,
+                    outer_idx=outer_idx
+                )
+                U, S, V = _svd_fit_objects(X_std[train_idx, :])
+                coef = _ridge_coef_shared_alpha_from_svd(U, S, V, Y_std[train_idx, :], best_alpha)
+                alphas_for_fold = None
+            else:
+                best_alphas_vec, inner_info = _select_alphas_per_neuron_grid(
+                    inner_folds, Y_std, X_std, np.asarray(alpha_grid),
+                    progress=progress, outer_idx=outer_idx
+                )
+                U, S, V = _svd_fit_objects(X_std[train_idx, :])
+                coef = _ridge_coef_per_neuron_alpha_from_svd(U, S, V, Y_std[train_idx, :], best_alphas_vec)
+                best_alpha = np.nan
+                alphas_for_fold = best_alphas_vec.tolist()
+
+            Xtr = X_std[train_idx, :]; Xte = X_std[test_idx, :]
+            Yhat_tr = Xtr @ coef.T
+            Yhat_te = Xte @ coef.T
+            train_r2_vec = _r2_per_neuron(Y_std[train_idx, :], Yhat_tr)
+            test_r2_vec  = _r2_per_neuron(Y_std[test_idx, :], Yhat_te)
+            train_r2 = float(np.nanmean(train_r2_vec))
+            test_r2  = float(np.nanmean(test_r2_vec))
+            gap = float(train_r2 - test_r2)
+
+        # Unstandardize test predictions
         yhat_te_orig = (Yhat_te * y_sd[np.newaxis, :]) + y_mu[np.newaxis, :]
         resid_te_orig = Y_full[test_idx, :] - yhat_te_orig
         stitched_predictions[test_idx, :] = yhat_te_orig
-        stitched_residuals[test_idx, :]   = resid_te_orig
+        stitched_residuals[test_idx, :] = resid_te_orig
         filled_mask[test_idx] = True
 
-        # Save fold details (note: alphas_per_cell if per_neuron_alpha=True)
+        # Save fold
         results['outer_folds'][outer_idx] = {
             'outer_fold_sizes': {'train_T': int(len(train_idx)), 'test_T': int(len(test_idx))},
-            'alpha': (float(best_alpha) if not per_neuron_alpha else None),
-            'alphas_per_cell': alphas_for_fold,            
+            'alpha': (None if per_neuron_alpha or use_per_cell_design else float(best_alpha)),
+            'alphas_per_cell': (alphas_for_fold if use_per_cell_design or per_neuron_alpha else None),
             'hyperopt_details': inner_info,
             'train_r2': train_r2,
             'test_r2': test_r2,
-            'train_r2_per_cell': np.asarray(train_r2_vec).tolist(),
-            'test_r2_per_cell': np.asarray(test_r2_vec).tolist(),
+            'train_r2_per_cell': train_r2_vec.tolist(),
+            'test_r2_per_cell': test_r2_vec.tolist(),
             'overfitting_score': gap,
             'normalization': {
                 'y_mean': y_mu.tolist(), 'y_std': y_sd.tolist(),
@@ -499,15 +792,15 @@ def run_glm_nested_cv(activity_traces: xr.DataArray,
             },
             'model': {
                 'coef': coef.tolist(),
-                'coef_shape': {'n_cells': int(Y_full.shape[1]), 'n_regressors': int(X_aug_std.shape[1])},
+                'coef_shape': {'n_cells': int(N), 'n_regressors': int(coef.shape[1])},
                 'cell_roi_id': cell_roi_labels,
                 'regressor_labels': regressor_labels
             },
-            'coeff_partition_info': {'exogenous': {'start': 0, 'stop': X_std.shape[1]}, **coeff_part_update},
+            'coeff_partition_info': coeff_partition_info,
+            'population_mean': loo_popmean_block,
             'pca': pc_block
         }
 
-        # Accumulate summaries
         test_r2_list.append(test_r2); train_r2_list.append(train_r2); overfit_gap_list.append(gap)
         test_r2_per_cell_all.append(np.asarray(test_r2_vec, dtype=float))
         train_r2_per_cell_all.append(np.asarray(train_r2_vec, dtype=float))

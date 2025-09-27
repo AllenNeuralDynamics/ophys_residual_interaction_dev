@@ -22,12 +22,20 @@
 			"mount": "multiplane-ophys_767022_2025-02-20_09-23-25_ctl-vb-design-matrix_2025-09-17_03-52-05"
 		},
 		{
+			"id": "1522ae56-20aa-485a-898c-f3438236ddc7",
+			"mount": "ROICat_temp_767022_new_ophys_with_old_ophys_2025-09-26"
+		},
+		{
 			"id": "40f87034-1c97-4c4d-aea4-74beec4a5bcc",
 			"mount": "ROICat_temp_755252_new_ophys_with_old_ophys"
 		},
 		{
 			"id": "40f8b385-7819-4d0e-88f6-3964f9a70671",
 			"mount": "multiplane-ophys_755252_2024-12-17_08-56-37_ctl-vb-design-matrix_2025-09-17_03-24-04"
+		},
+		{
+			"id": "4de8ed79-9dd6-4469-895c-e0a5982b2fc6",
+			"mount": "ROICat_temp_755252_new_ophys_with_old_ophys_2025-09-26"
 		},
 		{
 			"id": "767928eb-a122-4b17-b6e2-6d145f264414",
