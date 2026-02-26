@@ -42,6 +42,10 @@
 			"mount": "multiplane-ophys_755252_2024-12-19_11-34-11_ctl-vb-design-matrix_2025-09-17_03-24-21"
 		},
 		{
+			"id": "7892fc35-3a13-43ff-a619-cca1de37de8e",
+			"mount": "multiplane-ophys_755252_2024-12-04_12-06-54_ctl-vb-design-matrix_2025-09-17_03-16-52"
+		},
+		{
 			"id": "8a66b73c-5729-4c52-8845-60d527232f9d",
 			"mount": "multiplane-ophys_782149_2025-04-08_09-28-39_ctl-vb-design-matrix_2025-09-18_07-06-34"
 		},
